@@ -26,6 +26,9 @@ export type Trial = {
   resource: Resource
   snapshot: Settings
   phase: 'saved' | 'switching-off' | 'off' | 'restoring' | 'restored' | 'handed-over'
+  /** Times in milliseconds. Each is set only when last-call saw for itself that the resource was off. */
+  outageStart?: number
+  outageEnd?: number
 }
 
 export interface Store {
@@ -38,7 +41,9 @@ export interface Store {
 
 export type Deps = { aws: Aws; store: Store; now: () => number }
 
-export type RefusalReason = 'not-allowed' | 'not-found' | 'already-off' | 'trial-open'
+export type RefusalReason =
+  | 'not-allowed' | 'not-found' | 'already-off' | 'trial-open'
+  | 'no-snapshot' | 'no-restore-timer' | 'deadline-passed' | 'changed-since-snapshot' | 'already-started' | 'restore-started'
 
 export class Refused extends Error {
   reason: RefusalReason
@@ -56,6 +61,30 @@ export async function save({ aws, store }: Deps, id: string, resource: Resource)
   if (!snapshot) throw new Refused('not-found')
   if (isOff(snapshot)) throw new Refused('already-off')
   if (!(await store.create({ id, resource, snapshot, phase: 'saved' }))) throw new Refused('trial-open')
+}
+
+/** Starts the outage. `restoreAt` is when the separate restore timer will fire, in milliseconds. */
+export async function switchOff({ aws, store, now }: Deps, id: string, restoreAt: number | undefined): Promise<void> {
+  const trial = await store.get(id)
+  if (!trial) throw new Refused('no-snapshot')
+  if (trial.phase !== 'saved') throw new Refused(startedReason(trial))
+  if (restoreAt === undefined || !Number.isFinite(restoreAt)) throw new Refused('no-restore-timer')
+  await requireAllowed(aws, trial.resource)
+  const current = await read(aws, trial.resource)
+  if (!current) throw new Refused('not-found')
+  if (switchOf(current) !== switchOf(trial.snapshot)) throw new Refused('changed-since-snapshot')
+  if (now() >= restoreAt) throw new Refused('deadline-passed')
+
+  // Recorded before the AWS call, so a crash in between can still be restored.
+  if (!(await store.update(id, ['saved'], { phase: 'switching-off' }))) {
+    throw new Refused(startedReason((await store.get(id))!))
+  }
+  await setSwitch(aws, trial.resource, current, current.type === 'lambda' ? 0 : 'DISABLED')
+  await store.update(id, ['switching-off'], { phase: 'off', outageStart: now() })
+}
+
+function startedReason({ phase }: Trial): RefusalReason {
+  return phase === 'switching-off' || phase === 'off' ? 'already-started' : 'restore-started'
 }
 
 async function requireAllowed(aws: Aws, resource: Resource) {
@@ -77,6 +106,15 @@ async function read(aws: Aws, resource: Resource): Promise<Settings | undefined>
 
 function switchOf(settings: Settings) {
   return settings.type === 'lambda' ? settings.concurrency : settings.schedule.State
+}
+
+/** Changes only the switch. A schedule's other current fields are sent back too, because AWS resets any left out. */
+async function setSwitch(aws: Aws, resource: Resource, current: Settings, value: ReturnType<typeof switchOf>) {
+  if (resource.type === 'lambda') {
+    await aws.setConcurrency(resource.name, value as number | null)
+  } else if (current.type === 'schedule') {
+    await aws.updateSchedule(resource.group, resource.name, { ...current.schedule, State: value as Schedule['State'] })
+  }
 }
 
 function isOff(settings: Settings) {
