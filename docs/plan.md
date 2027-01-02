@@ -36,6 +36,9 @@ Refuses if:
 - the restore deadline has passed
 - a restore has started or the trial has ended
 - the `allowed` tag is gone
+- someone changed the switch after the snapshot, because restoring would overwrite their change
+
+Whatever runs it must stop it well within 1 minute. Restore relies on a crashed switch-off having no effect after that.
 
 ### Restore
 
@@ -47,6 +50,7 @@ Makes one attempt and is safe to repeat. Does not require the tag, so removing i
 | The switch already matches the snapshot | Changes nothing | Restored |
 | Someone set the switch to something else | Leaves it alone and alerts | Handed over |
 | The resource was deleted | Alerts | Handed over |
+| A switch-off may still be running (unfinished and under 1 minute old) and the switch is not off | Reports that it should be tried again | Stays open and blocks new trials |
 | The attempt fails, or the check afterwards does not match | Reports the failure | Stays open and blocks new trials |
 
 It reads the resource again afterwards to confirm the switch is back on.
@@ -56,8 +60,10 @@ It reads the resource again afterwards to confirm the switch is back on.
 The first matching rule wins:
 
 1. Any blocked call: **keep**, even if the trial was handed over.
-2. Handed over, watch data missing, new errors elsewhere, or no scheduled run due during the outage: **inconclusive**, with the reason and any errors listed.
+2. Handed over, outage length unknown, watch data missing, new errors elsewhere, or no scheduled run due during the outage: **inconclusive**, with the reason and any errors listed.
 3. Otherwise: **delete candidate**.
+
+The outage length is unknown if nothing was switched off, switch-off crashed, or someone switched the resource back on early. Otherwise a short silence could be reported as a long one.
 
 Confidence in a delete candidate depends on the actual outage length:
 
@@ -81,12 +87,13 @@ Tests call the four operations from the outside and never check internals. They 
 
 ## Known limits
 
-- An edit made between restore's read and its write could be overwritten. AWS offers no conditional update here.
-- A switch-off and a restore at the same instant could still leave the resource off. Restore's final check narrows this; the step 4 crash tests should target it.
+- An edit made between an operation's read and its write, in switch off or restore, could be overwritten. AWS offers no conditional update here.
+- A switch-off that somehow takes effect more than 1 minute after it started could leave the resource off with its trial ended. The step 4 crash tests should target this.
 - Fakes prove our logic, not how AWS behaves.
 
 ## To check in later steps
 
 - **Early in step 2:** concurrency can be set to 0 in this project, whose total limit is 10.
+- **Step 3:** the function that runs switch off needs a timeout of 30 seconds or less, and restore must be retried for longer than 1 minute.
 - **Step 3:** IAM must allow restore on a resource whose tag was removed.
 - Restoring a limit such as 5 probably cannot be tested on real AWS here, because AWS requires some concurrency to stay unreserved.

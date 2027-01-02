@@ -16,6 +16,14 @@ _Avoid_: Downtime, pause
 The resource's original settings, saved before the outage so they can be put back exactly.
 _Avoid_: Backup, saved state
 
+**Switch**:
+The one setting last-call changes to turn a resource off and on: a function's concurrency or a schedule's state.
+_Avoid_: Toggle, flag
+
+**Restore timer**:
+A timer separate from the trial that ends the outage even if everything else fails.
+_Avoid_: Watchdog, failsafe
+
 **Blocked call**:
 An attempt to use the resource that was refused because of the outage.
 _Avoid_: Throttle, rejected request
