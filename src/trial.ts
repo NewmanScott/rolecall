@@ -1,9 +1,13 @@
+import { isDeepStrictEqual } from 'node:util'
+
 export type Resource =
   | { type: 'lambda'; name: string }
   | { type: 'schedule'; group: string; name: string }
 
 /** Every field `UpdateSchedule` accepts, and nothing else: no ARN or modification dates. */
 export type Schedule = { State: 'ENABLED' | 'DISABLED'; [field: string]: unknown }
+
+export type Alert = 'edited-by-someone-else' | 'switch-changed-by-someone-else' | 'resource-deleted'
 
 /** `null` concurrency means the function has no limit of its own. */
 export type Settings =
@@ -26,9 +30,13 @@ export type Trial = {
   resource: Resource
   snapshot: Settings
   phase: 'saved' | 'switching-off' | 'off' | 'restoring' | 'restored' | 'handed-over'
+  /** Set before the AWS call, so an "off" that last-call did not cause can be told apart. */
+  switchOffAttempted?: true
   /** Times in milliseconds. Each is set only when last-call saw for itself that the resource was off. */
   outageStart?: number
   outageEnd?: number
+  /** What the caller should tell a person about. Set when the trial ends. */
+  alerts?: Alert[]
 }
 
 export interface Store {
@@ -76,11 +84,44 @@ export async function switchOff({ aws, store, now }: Deps, id: string, restoreAt
   if (now() >= restoreAt) throw new Refused('deadline-passed')
 
   // Recorded before the AWS call, so a crash in between can still be restored.
-  if (!(await store.update(id, ['saved'], { phase: 'switching-off' }))) {
+  if (!(await store.update(id, ['saved'], { phase: 'switching-off', switchOffAttempted: true }))) {
     throw new Refused(startedReason((await store.get(id))!))
   }
   await setSwitch(aws, trial.resource, current, current.type === 'lambda' ? 0 : 'DISABLED')
-  await store.update(id, ['switching-off'], { phase: 'off', outageStart: now() })
+  if (await store.update(id, ['switching-off'], { phase: 'off', outageStart: now() })) return
+
+  // A restore started during the AWS call and may have looked before it landed, so undo it here.
+  const latest = await read(aws, trial.resource)
+  if (latest && isOff(latest)) await setSwitch(aws, trial.resource, latest, switchOf(trial.snapshot))
+  throw new Refused('restore-started')
+}
+
+export type RestoreResult = { outcome: 'restored' | 'handed-over'; alerts: Alert[] }
+
+/** Makes one attempt to end the outage. If it throws, the trial stays open: call it again. */
+export async function restore({ aws, store, now }: Deps, id: string): Promise<RestoreResult> {
+  await store.update(id, ['saved', 'switching-off', 'off'], { phase: 'restoring' })
+  const trial = await store.get(id)
+  if (!trial) throw new Refused('no-snapshot')
+  if (trial.phase !== 'restoring') return { outcome: trial.phase as RestoreResult['outcome'], alerts: trial.alerts ?? [] }
+
+  const end = async (outcome: RestoreResult['outcome'], alerts: Alert[]): Promise<RestoreResult> => {
+    await store.update(id, ['restoring'], { phase: outcome, alerts })
+    return { outcome, alerts }
+  }
+
+  const { resource, snapshot } = trial
+  let current = await read(aws, resource)
+  if (current && isOff(current) && trial.switchOffAttempted) {
+    // Kept from the first attempt: if that attempt worked but its reply was lost, the outage ended then.
+    if (trial.outageEnd === undefined) await store.update(id, ['restoring'], { outageEnd: now() })
+    await setSwitch(aws, resource, current, switchOf(snapshot))
+    current = await read(aws, resource)
+    if (current && switchOf(current) !== switchOf(snapshot)) throw new Error(`Restore of trial ${id} was not confirmed`)
+  }
+  if (!current) return end('handed-over', ['resource-deleted'])
+  if (switchOf(current) !== switchOf(snapshot)) return end('handed-over', ['switch-changed-by-someone-else'])
+  return end('restored', isDeepStrictEqual(current, snapshot) ? [] : ['edited-by-someone-else'])
 }
 
 function startedReason({ phase }: Trial): RefusalReason {
