@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { restore, save, switchOff } from '../src/trial.ts'
 import type { Resource } from '../src/trial.ts'
-import { fn, HOUR, schedule, setup } from './fakes.ts'
+import { fn, HOUR, MINUTE, schedule, setup } from './fakes.ts'
 
 const crash = () => { throw new Error('crash') }
 
@@ -98,6 +98,29 @@ test('repeating restore returns the same answer and leaves later changes alone',
   assert.equal(concurrency(), 0)
 })
 
+test('restore does not hand over while a switchOff may still land', async () => {
+  const { deps, aws, clock } = setup()
+  await save(deps, 't1', fn)
+  aws.before.setConcurrency = crash
+  await assert.rejects(switchOff(deps, 't1', clock.time + HOUR), /crash/)
+  aws.functions.get('report')!.concurrency = 7
+  await assert.rejects(restore(deps, 't1'), /may still be running/)
+  clock.time += MINUTE
+  assert.equal((await restore(deps, 't1')).outcome, 'handed-over')
+})
+
+for (const later of [0, 7]) {
+  test(`an overlapping restore leaves a concurrency of ${later} set after the trial ended`, async () => {
+    const { deps, aws, concurrency } = await midOutage(fn)
+    aws.before.getConcurrency = async () => {
+      await restore(deps, 't1')
+      aws.functions.get('report')!.concurrency = later
+    }
+    assert.deepEqual(await restore(deps, 't1'), { outcome: 'restored', alerts: [] })
+    assert.equal(concurrency(), later)
+  })
+}
+
 test('a failed restore blocks new trials until a later attempt succeeds', async () => {
   const { deps, aws, concurrency } = await midOutage(fn)
   aws.before.setConcurrency = crash
@@ -129,6 +152,7 @@ for (const resource of [fn, schedule]) {
         await save(world.deps, 't1', resource)
         world.aws[when][method] = crash
         await assert.rejects(switchOff(world.deps, 't1', world.clock.time + HOUR), /crash/)
+        world.clock.time += MINUTE
         assert.equal((await restore(world.deps, 't1')).outcome, 'restored')
         assert.ok(isOn(world))
       })
@@ -144,6 +168,27 @@ for (const resource of [fn, schedule]) {
     }
   }
 
+  test(`a ${resource.type} is restored when the confirming read crashes and restore is retried`, async () => {
+    const world = await midOutage(resource)
+    world.aws.after[write] = () => { world.aws.before[get] = crash }
+    await assert.rejects(restore(world.deps, 't1'), /crash/)
+    await assert.rejects(save(world.deps, 't2', resource), { reason: 'trial-open' })
+    const first = await restore(world.deps, 't1')
+    assert.deepEqual(first, { outcome: 'restored', alerts: [] })
+    assert.deepEqual(await restore(world.deps, 't1'), first)
+    assert.ok(isOn(world))
+  })
+
+  test(`a crash during save leaves a ${resource.type} on and the next trial free`, async () => {
+    for (const method of [tag, get] as const) {
+      const world = setup()
+      world.aws.after[method] = crash
+      await assert.rejects(save(world.deps, 't1', resource), /crash/)
+      assert.ok(isOn(world))
+      await save(world.deps, 't2', resource)
+    }
+  })
+
   test(`a late switchOff cannot turn a restored ${resource.type} off`, async () => {
     const world = setup()
     await save(world.deps, 't1', resource)
@@ -152,13 +197,18 @@ for (const resource of [fn, schedule]) {
     assert.ok(isOn(world))
   })
 
-  test(`a ${resource.type} ends up on when a whole restore runs just before switchOff's AWS call`, async () => {
-    const world = setup()
-    await save(world.deps, 't1', resource)
-    world.aws.before[write] = () => restore(world.deps, 't1')
-    await assert.rejects(switchOff(world.deps, 't1', world.clock.time + HOUR), { reason: 'restore-started' })
-    assert.ok(isOn(world))
-  })
+  for (const crashes of [false, true]) {
+    test(`a ${resource.type} can be restored when switchOff's AWS call lands after a restore attempt${crashes ? ' and then crashes' : ''}`, async () => {
+      const world = setup()
+      await save(world.deps, 't1', resource)
+      world.aws.before[write] = () => assert.rejects(restore(world.deps, 't1'), /may still be running/)
+      if (crashes) world.aws.after[write] = crash
+      await assert.rejects(switchOff(world.deps, 't1', world.clock.time + HOUR), crashes ? /crash/ : { reason: 'restore-started' })
+      await assert.rejects(save(world.deps, 't2', resource === fn ? schedule : fn), { reason: 'trial-open' })
+      assert.equal((await restore(world.deps, 't1')).outcome, 'restored')
+      assert.ok(isOn(world))
+    })
+  }
 
   test(`a ${resource.type} stays on when a restore starts while switchOff is checking`, async () => {
     const world = setup()

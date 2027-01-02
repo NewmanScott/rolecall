@@ -1,3 +1,4 @@
+import { hasEnded } from '../src/trial.ts'
 import type { Aws, Deps, Resource, Schedule, Store, Trial } from '../src/trial.ts'
 
 type Hooks = Partial<Record<keyof Aws, () => unknown>>
@@ -61,9 +62,7 @@ export class FakeStore implements Store {
 
   async create(trial: Trial) {
     if (this.trials.has(trial.id)) throw new Error(`Trial ${trial.id} already exists`)
-    for (const { phase } of this.trials.values()) {
-      if (phase !== 'restored' && phase !== 'handed-over') return false
-    }
+    for (const other of this.trials.values()) if (!hasEnded(other)) return false
     this.trials.set(trial.id, structuredClone(trial))
     return true
   }

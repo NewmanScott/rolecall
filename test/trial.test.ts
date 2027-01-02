@@ -105,3 +105,11 @@ test('switchOff refuses to run twice', async () => {
   await switchOff(deps, 't1', clock.time + HOUR)
   await assert.rejects(switchOff(deps, 't1', clock.time + HOUR), { reason: 'already-started' })
 })
+
+test("switchOff refuses if the allowed tag is gone from a schedule's group", async () => {
+  const { deps, aws, clock, schedule: current } = setup()
+  await save(deps, 't1', schedule)
+  aws.groupTags.delete('nightly')
+  await assert.rejects(switchOff(deps, 't1', clock.time + HOUR), { reason: 'not-allowed' })
+  assert.equal(current()!.State, 'ENABLED')
+})

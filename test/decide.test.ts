@@ -62,6 +62,14 @@ for (const missing of ['blockedCalls', 'newErrors', 'scheduledRunsDue'] as const
   })
 }
 
+for (const invalid of [NaN, null, -1]) {
+  test(`a count of ${invalid} is missing data, not silence`, async () => {
+    const count = invalid as number
+    assert.deepEqual((await trial(fn, { ...silence, blockedCalls: count })).reasons, ['watch-data-missing'])
+    assert.deepEqual((await trial(schedule, { ...silence, scheduledRunsDue: count })).reasons, ['watch-data-missing'])
+  })
+}
+
 test('a schedule with no run due is inconclusive', async () => {
   const report = await trial(schedule, { ...silence, scheduledRunsDue: 0 })
   assert.equal(report.recommendation, 'inconclusive')
@@ -94,7 +102,19 @@ test('silence is inconclusive when there was no outage', async () => {
   assert.deepEqual((await decide(deps, 't1', silence)).reasons, ['outage-length-unknown'])
 })
 
-test('the outage length does not include failed restore attempts', async () => {
+test('the outage length includes time spent off after a failed restore', async () => {
+  const { deps, aws, clock } = setup()
+  await save(deps, 't1', fn)
+  await switchOff(deps, 't1', clock.time + 2 * DAY)
+  clock.time += MINUTE
+  aws.before.setConcurrency = () => { throw new Error('throttled') }
+  await assert.rejects(restore(deps, 't1'), /throttled/)
+  clock.time += DAY
+  await restore(deps, 't1')
+  assert.equal((await decide(deps, 't1', silence)).outageMs, DAY + MINUTE)
+})
+
+test('the outage length stops at a restore that worked but lost its reply', async () => {
   const { deps, aws, clock } = setup()
   await save(deps, 't1', fn)
   await switchOff(deps, 't1', clock.time + 2 * DAY)
@@ -116,5 +136,5 @@ test('decide refuses until the trial has ended', async () => {
   const { deps } = setup()
   await assert.rejects(decide(deps, 't1', silence), { reason: 'no-snapshot' })
   await save(deps, 't1', fn)
-  await assert.rejects(decide(deps, 't1', silence), { reason: 'trial-open' })
+  await assert.rejects(decide(deps, 't1', silence), { reason: 'trial-not-ended' })
 })

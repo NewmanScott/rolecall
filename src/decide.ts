@@ -1,12 +1,12 @@
-import { Refused } from './trial.ts'
+import { hasEnded, Refused } from './trial.ts'
 import type { Alert, Deps } from './trial.ts'
 
 /** What was seen during the outage. Leave a field out if it could not be read: missing data is never silence. */
 export type WatchResults = {
-  blockedCalls?: number | undefined
-  newErrors?: string[] | undefined
+  blockedCalls?: number
+  newErrors?: string[]
   /** Only needed for schedules. */
-  scheduledRunsDue?: number | undefined
+  scheduledRunsDue?: number
 }
 
 export type Reason =
@@ -31,9 +31,11 @@ const DAY = 24 * HOUR
 export async function decide({ store }: Deps, id: string, watch: WatchResults): Promise<Report> {
   const trial = await store.get(id)
   if (!trial) throw new Refused('no-snapshot')
-  if (trial.phase !== 'restored' && trial.phase !== 'handed-over') throw new Refused('trial-open')
+  if (!hasEnded(trial)) throw new Refused('trial-not-ended')
 
-  const { blockedCalls, newErrors, scheduledRunsDue } = watch
+  const { newErrors } = watch
+  const blockedCalls = validCount(watch.blockedCalls)
+  const scheduledRunsDue = validCount(watch.scheduledRunsDue)
   const isSchedule = trial.resource.type === 'schedule'
   const outageMs = trial.outageStart === undefined || trial.outageEnd === undefined
     ? undefined
@@ -57,4 +59,9 @@ export async function decide({ store }: Deps, id: string, watch: WatchResults): 
 
   const confidence = isSchedule || outageMs < HOUR ? 'low' : outageMs < DAY ? 'medium' : 'high'
   return { recommendation: 'delete-candidate', confidence, reasons: ['silence'], ...facts }
+}
+
+/** A count that is not a whole number, such as NaN or null from JSON, is missing data. */
+function validCount(count: number | undefined) {
+  return Number.isInteger(count) && count! >= 0 ? count : undefined
 }
